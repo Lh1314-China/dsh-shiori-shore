@@ -1,4 +1,4 @@
-"""MCP 服务端：注册 52 个工具，名字与参数严格对齐 `test/schemas.json`。
+"""MCP 服务端：注册 61 个工具，工具名以本文件为准（`test/schemas.json` 只是历史快照）。
 
 三条纪律：
 
@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 import json
 import logging
 import os
@@ -45,7 +46,7 @@ log = logging.getLogger("shore.server")
 async def _lifespan(_app: Any):
     """进程活多久，监听就活多久。
 
-    这就是「只在模型醒着时监听」的实现方式：轮询任务挂在 MCP 进程里，
+    这就是「只在宿主进程活着时监听」的实现方式：轮询任务挂在 MCP 进程里，
     会话一关，进程一退，监听自动消失——不需要谁记得去关。
     """
     task: asyncio.Task | None = None
@@ -84,11 +85,51 @@ def _refresh_credential() -> None:
         _CLI = Client(cred)
 
 
+# 2026-11-27 加：发送类工具的真回执。
+# ledger 只记「这次调用有没有抛异常」，但发送要的是「这条评论/私信/弹幕到底发出去没有」。
+# 这些工具每次执行都往 sent.jsonl 写一行（成功记 rpid/msg_key，失败记 error）。
+_SENT_TOOLS = {
+    "bili_reply",
+    "bili_circle_reply",
+    "bili_send_message",
+    "bili_live_send_danmaku",
+    "bili_dm_autoreply",
+}
+
+
+def _record_sent(name: str, args: dict[str, Any], payload: dict[str, Any]) -> None:
+    """写真回执：sent.jsonl 一行一条，失败也写（ok:false + error）。"""
+    try:
+        rec: dict[str, Any] = {
+            "ts": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+            "tool": name,
+            "ok": bool(payload.get("ok")),
+        }
+        for key in ("bvid", "rpid", "room_id", "receiver_uid", "uid"):
+            if args.get(key) not in (None, ""):
+                rec[key] = args[key]
+        text = str(args.get("text") or "")
+        if text:
+            rec["text"] = text[:80]
+        for key in ("rpid", "msg_key", "rpid_str", "keys"):
+            if payload.get(key) not in (None, ""):
+                rec[key] = payload[key]
+        if not rec["ok"]:
+            rec["error"] = str(payload.get("error") or "")[:200]
+
+        path = Path(DATA_DIR) / "sent.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
+    except Exception:  # noqa: BLE001 —— 回执写失败绝不影响发送本身
+        log.warning("写发送回执失败", exc_info=True)
+
+
 async def _emit(name: str, coro: Any, args: dict[str, Any] | None = None) -> str:
     """统一出口：包 ok 字段、记账本、把异常压成 JSON。"""
     start = time.perf_counter()
     ok = True
-    payload: dict[str, Any]
+    payload: dict[str, Any] = {"ok": False}
 
     try:
         data = await coro
@@ -113,6 +154,8 @@ async def _emit(name: str, coro: Any, args: dict[str, Any] | None = None) -> str
                 ok=ok,
                 elapsed_ms=int((time.perf_counter() - start) * 1000),
             )
+        if name in _SENT_TOOLS:
+            _record_sent(name, args or {}, payload)
 
     return json.dumps(payload, ensure_ascii=False, default=str)
 
@@ -255,9 +298,21 @@ async def bili_fav(bvid: str, fav: bool = True, media_id: int = 0) -> str:
 
 
 @mcp.tool()
-async def bili_reply(bvid: str, text: str, rpid: int = 0, root: int = 0) -> str:
-    """在B站视频下发表评论或回复某条评论。"""
-    return await _emit("bili_reply", tools_user.reply(_CLI, bvid, text, rpid, root), {"bvid": bvid})
+async def bili_reply(bvid: str, text: str, rpid: int = 0, root: int = 0, pic: str = "") -> str:
+    """在B站视频下发表评论或回复某条评论；可带一张本地图片（jpg/png/webp）。
+
+    Args:
+        bvid: 视频 BV 号
+        text: 评论文字
+        rpid: 要回复的评论 rpid（0 = 发新评论）
+        root: 楼中楼的根评论 rpid（回复楼中楼时用；发新评论留 0）
+        pic: 可选，本地图片路径；给了就上传并随评论发出
+    """
+    return await _emit(
+        "bili_reply",
+        tools_user.reply(_CLI, bvid, text, rpid, root, [pic] if pic else None),
+        {"bvid": bvid, "pic": bool(pic)},
+    )
 
 
 @mcp.tool()
@@ -511,8 +566,20 @@ async def bili_follow(uid: int, action: str = "follow") -> str:
 # ======================================================================
 @mcp.tool()
 async def bili_report_save(markdown: str) -> str:
-    """把这一轮的 Markdown 报告整份写到 dataDir/out/<今天>.md（覆盖写）。"""
+    """把这一轮的 Markdown 报告整份写到 dataDir/out/<今天>.md（覆盖写）。
+
+    写完会自动回解析成 out/history.jsonl——报告即事实源，不只给人看。
+    """
     return await _emit("bili_report_save", tools_local.report_save(DATA_DIR, markdown), {})
+
+
+@mcp.tool()
+async def bili_report_harvest(date: str = "") -> str:
+    """把某天的报告回解析成 out/history.jsonl（不传 date 就是今天）。
+
+    适合手动补解析：比如报告是别处写的、或者想重跑一遍历史。
+    """
+    return await _emit("bili_report_harvest", tools_local.report_harvest(DATA_DIR, date), {})
 
 
 @mcp.tool()
@@ -537,6 +604,16 @@ async def bili_archive_append(lines: list[str]) -> str:
 async def bili_memory_append(what: str, why: str = "", bvid: str = "") -> str:
     """往记忆 memory.jsonl 追加一条（值得跨天记住的观察，不是流水账）。"""
     return await _emit("bili_memory_append", tools_local.memory_append(DATA_DIR, what, why, bvid), {})
+
+
+@mcp.tool()
+async def bili_memory_read(limit: int = 10) -> str:
+    """读回最近 N 条记忆（memory.jsonl 尾部）。
+
+    2026-11-27 补：原来记忆只写不读，偏好记了却不回流到行为。现在能读回来了——
+    唤醒时也自动带最近几条，不用每次手动翻。
+    """
+    return await _emit("bili_memory_read", tools_local.memory_read(DATA_DIR, limit), {})
 
 
 @mcp.tool()

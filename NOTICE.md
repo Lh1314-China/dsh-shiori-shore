@@ -1,31 +1,31 @@
 # NOTICE
 
-本包以 **MIT** 许可发布，完整文本见 [LICENSE](./LICENSE)。
+`dsh-shiori-shore`（中文名「汐岸」）是 MIT 许可的第三方说明页。
 
-## 第三方 MIT 部分（宿主侧，仅两个文件）
+## Python 侧
 
-- `lib/hostdeps.mjs`：与 `dsh-bili-pond@1.3.14` 的同名文件**逐字节相同**
-- `lib/mcp.mjs`：基于 `dsh-bili-pond` 的同名文件改写（加了 `listTools()`、
-  `startupTimeoutMs`、默认 clientInfo 名）
+`python/shore/` 共 13 个模块**全部自研**，不包含任何第三方代码：
 
-版权与许可：
+- 不依赖 `bilibili-api-python`（GPL-3.0-or-later）。HTTP 用 Python 标准库，
+  WBI 签名、cookie、412 退避、弹幕解压均为自写实现；依赖清单只有 `mcp`。
+- 不包含 **bilibili-mcp**（AGI_Ananas）、**dsh-bili-pond**（YOYOLnFu）、
+  **dsh-bili-scroll**（dsh-bili-duty contributors）的代码、注释或字符串。
+- 因此 Python 侧按 **MIT** 分发。
 
-```text
-MIT License
-Copyright (c) 2026 YOYOLnFu and dsh-bili-duty contributors
-```
+## 宿主侧保留的第三方 MIT 部分
 
-`dsh-bili-pond` 自身衍生自 `dsh-bili-scroll`（同为 MIT，Copyright (c) 2026
-dsh-bili-duty contributors）。完整许可文本见 [THIRD-PARTY-NOTICES.md](./THIRD-PARTY-NOTICES.md)。
+- `lib/hostdeps.mjs` 与 `dsh-bili-pond 1.3.14` 的同名文件逐字节相同
+  （MIT，Copyright (c) 2026 YOYOLnFu）。
+- `lib/mcp.mjs` 基于 `dsh-bili-pond` 的同名文件改写（MIT）。
+- `dsh-bili-pond` 自身衍生自 **dsh-bili-scroll**
+  （MIT，Copyright (c) 2026 dsh-bili-duty contributors）。
+
+上述 MIT 代码的版权声明保留在各自文件内。
 
 ## 本项目原创部分
 
-- `index.js`、`lib/schema.mjs`、`lib/python.mjs`，以及 `lib/mcp.mjs` 的扩展
-- `python/` 下的全部模块（HTTP 用标准库，WBI 签名、cookie、412 退避、弹幕解压均为自写；
-  依赖只有 `mcp`，**不依赖** `bilibili-api-python`，也**不包含**任何第三方代码）
-- `test/`
+- `index.js`、`lib/schema.mjs`、`lib/python.mjs`、`lib/mcp.mjs` 的扩展
+- `python/shore/` 全部 13 个模块、`python/shore_server.py`
+- `test/` 下的全部测试（含 manifest-check、live-probe、define-live、list-tools）
 
-## 历史
-
-v0.1.x 的 Python 侧曾派生自第三方 MIT 项目，并依赖 GPL 的 `bilibili-api-python`。
-从 0.2.0 起 Python 侧已全部重写；本仓库不包含、也不再分发 v0.1.x。
+MIT © 2026 Lh1314-China

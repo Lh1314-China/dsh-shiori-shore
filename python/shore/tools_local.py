@@ -60,7 +60,55 @@ async def report_save(data_dir: Path, markdown: str) -> dict:
 
     path = Path(data_dir) / "out" / f"{_today()}.md"
     _write(path, body)
-    return {"path": str(path), "bytes": len(body.encode("utf-8")), "date": _today()}
+    # 2026-11-27 加：写完就回解析成结构化记录——报告即事实源。
+    # 不设任何闸：想跑就跑，跑几轮算几轮。
+    harvested = await report_harvest(data_dir)
+    return {
+        "path": str(path),
+        "bytes": len(body.encode("utf-8")),
+        "date": _today(),
+        "harvested": harvested.get("picked", 0),
+    }
+
+
+async def report_harvest(data_dir: Path, date: str = "") -> dict:
+    """把某天的报告回解析成 out/history.jsonl（一条一行）。
+
+    解析规则（跟报告写法对齐）：
+      · `### BVxxxxxxxxxx 标题` 开一条新记录；
+      · 后面的普通行当作这条的摘录（最多攒 200 字）；
+      · 目录、标题行本身不算内容。
+    报告不存在就返回 found:false，不报错。
+    """
+    day = str(date or _today()).strip()
+    src = Path(data_dir) / "out" / f"{day}.md"
+    if not src.exists():
+        return {"date": day, "found": False, "picked": 0, "path": str(src)}
+
+    rows: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+    for raw in src.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.rstrip()
+        m = re.match(r"^#{2,4}\s*(BV[0-9A-Za-z]{10})\b(.*)$", line.strip())
+        if m:
+            if cur:
+                rows.append(cur)
+            cur = {"date": day, "bvid": m.group(1), "title": m.group(2).strip(" -—:：")}
+            continue
+        if cur is not None and line.strip() and not line.lstrip().startswith("#"):
+            note = str(cur.get("note") or "")
+            if len(note) < 200:
+                cur["note"] = f"{note} {line.strip()}".strip()
+    if cur:
+        rows.append(cur)
+
+    if not rows:
+        return {"date": day, "found": True, "picked": 0, "path": str(src)}
+
+    dst = Path(data_dir) / "out" / "history.jsonl"
+    for r in rows:
+        _append(dst, json.dumps(r, ensure_ascii=False) + "\n")
+    return {"date": day, "found": True, "picked": len(rows), "path": str(src), "history": str(dst)}
 
 
 async def diary_write(data_dir: Path, markdown: str) -> dict:
@@ -137,6 +185,43 @@ async def memory_append(data_dir: Path, what: str, why: str = "", bvid: str = ""
     path = Path(data_dir) / "memory.jsonl"
     _append(path, json.dumps(rec, ensure_ascii=False) + "\n")
     return {"path": str(path), "record": rec}
+
+
+async def memory_read(data_dir: Path, limit: int = 10) -> dict:
+    """读回最近 N 条记忆（2026-11-27 加）。
+
+    为什么需要它：memory.jsonl 原来只写不读——偏好记了却不回流到行为，
+    等于没记。这个函数给「下一轮提示词」和「调用方自己回看」用。
+    """
+    path = Path(data_dir) / "memory.jsonl"
+    try:
+        n = int(limit or 10)
+    except (TypeError, ValueError):
+        n = 10
+    n = max(1, min(n, 50))
+    if not path.exists():
+        return {"path": str(path), "total": 0, "items": [], "text": ""}
+
+    rows: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+
+    tail = rows[-n:]
+    return {
+        "path": str(path),
+        "total": len(rows),
+        "items": tail,
+        "text": "\n".join(
+            f"- {r.get('what', '')}" + (f"（{r['why']}）" if r.get("why") else "")
+            for r in tail
+        ),
+    }
 
 
 # ----------------------------------------------------------------------

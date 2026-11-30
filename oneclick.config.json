@@ -1,0 +1,116 @@
+{
+  "name": "dsh-shiori-shore",
+  "version": "0.3.2",
+  "title": "汐岸",
+  "summary": "把 B 站常用操作注册成 DSH 工具：搜索、观看、互动、直播、私信、本地账本，共 61 个工具。",
+  "capabilities": [
+    "读：搜索视频、评论、字幕、弹幕、视频详情、抽帧、用户与收藏夹、推荐流、榜单、热搜",
+    "写：点赞、投币、收藏、关注/拉黑、发评论或回复（可带图）、在 UP 主邀请楼里回复、发纯文本动态",
+    "直播：查直播间、看直播热门、读弹幕、蹲直播收新弹幕、发弹幕",
+    "私信与通知：发私信、读会话、未读数、@ 与回复通知、统一收件箱、标记已读",
+    "本地账本：报告、判重表、归档、memory.jsonl、日记、一句话状态、设置读写",
+    "可选新消息唤醒：轮询本地收件箱，有事件才往指定会话投摘要"
+  ],
+  "limits": [
+    "必须先在 B 站登录：调 shore_login 扫码，或把凭证放进 <dataDir>/bili_credential.json",
+    "写操作会真的落在账号上：评论、私信、弹幕发出后撤不回",
+    "没有自动评论循环；写工具只在被调用时执行一次",
+    "shore_dm_autoreply 只在被调用时发，受 pause / 安静时段 / 黑名单 / 频率闸门约束",
+    "私信必须显式给 receiver_uid，没有默认收件人和群发；插件也不设收件人白名单",
+    "插件不要求理由、不限额、不弹审批；约束要加在上层 agent 或预设里",
+    "平台风控（-352 / -412 / 禁言 / 弹幕 20 字 / 投稿实名 / 投币关注上限）是 B 站侧限制",
+    "评论的子回复不能带图（B 站返回 -400）",
+    "Windows 低完整性 Python 写 dataDir 可能 WinError 5，需要设 Low IL 或改 dataDir",
+    "Python ≥ 3.10 + mcp；Node ≥ 22；装完要重启 DSH"
+  ],
+  "coworkers": [
+    {
+      "plugin": "dsh-shiori-bridge",
+      "why": "用 bridge_dispatch 把读评论、起草、发布拆给多个子代理；子代理用 shore_comments 读、shore_reply 发，主脑用 bridge_synthesis 对照草稿"
+    },
+    {
+      "plugin": "dsh-shiori-driver",
+      "why": "把 shore_inbox_pending 的待处理消息写进 today.json，driver 派给挂 shore 工具的工人会话去回，回完用 shore_inbox_ack 标记"
+    },
+    {
+      "plugin": "dsh-cortex-memory",
+      "why": "唤醒只带最近 5 条 memory.jsonl；要跨天保留的结论处理完用 cortex_write 落进长期记忆"
+    }
+  ],
+  "engines": [
+    {
+      "name": "Python",
+      "why": "插件自带 Python MCP 服务端，需要 Python ≥ 3.10 并安装依赖 mcp",
+      "install": "python -m venv .venv; .\\.venv\\Scripts\\python.exe -m pip install -r python\\requirements.txt"
+    },
+    {
+      "name": "ffmpeg",
+      "why": "只有 shore_frames 抽视频画面时需要；没有它其它 60 个工具照常工作",
+      "install": "winget install Gyan.FFmpeg"
+    }
+  ],
+  "next": "装完重启 DSH，先调 shore_check_credential 看登录；未登录就先调 shore_login 扫码。",
+  "tools": [
+    { "name": "shore_login", "what": "生成 B 站登录二维码供扫码" },
+    { "name": "shore_login_check", "what": "查扫码状态：waiting / scanning / done / expired" },
+    { "name": "shore_check_credential", "what": "查当前登录凭证是否有效" },
+    { "name": "shore_search", "what": "搜 B 站视频：标题、BV 号、播放量、UP、时长" },
+    { "name": "shore_comments", "what": "取视频评论，可按热度或时间排序" },
+    { "name": "shore_circle_scan", "what": "只扫 UP 主本人发出的一级邀请评论，不发评论" },
+    { "name": "shore_subtitle", "what": "取视频 AI 字幕全文" },
+    { "name": "shore_danmaku", "what": "取视频弹幕" },
+    { "name": "shore_video_info", "what": "取视频详细信息" },
+    { "name": "shore_frames", "what": "用 ffmpeg 抽 1–5 帧存 jpg，返回本地路径" },
+    { "name": "shore_crawl", "what": "按关键词批量搜视频并抓评论与字幕" },
+    { "name": "shore_video_zones", "what": "列常用分区 ID" },
+    { "name": "shore_hot_videos", "what": "当前热门视频列表" },
+    { "name": "shore_hot_buzzwords", "what": "热搜词；source=hot 实时，lexicon 旧图鉴" },
+    { "name": "shore_weekly_hot", "what": "每周必看；week=0 取期数目录" },
+    { "name": "shore_rank", "what": "各分区排行榜" },
+    { "name": "shore_user_info", "what": "用户详细信息" },
+    { "name": "shore_user_videos", "what": "用户的投稿视频列表" },
+    { "name": "shore_favorite_lists", "what": "收藏夹列表（uid=0 表示当前账号）" },
+    { "name": "shore_favorite_content", "what": "收藏夹内的视频列表" },
+    { "name": "shore_feed", "what": "首页推荐流（登录态；失败退热门）" },
+    { "name": "shore_dynamic_feed", "what": "关注动态" },
+    { "name": "shore_like", "what": "点赞 / 取消点赞视频" },
+    { "name": "shore_fav", "what": "收藏 / 取消收藏；不给 media_id 进默认收藏夹" },
+    { "name": "shore_coin", "what": "给视频投币（每支最多 2 枚）" },
+    { "name": "shore_follow", "what": "关注 / 取关 / 拉黑 / 取消拉黑" },
+    { "name": "shore_reply", "what": "发评论或回复，可带一张本地 jpg/png/webp" },
+    { "name": "shore_circle_reply", "what": "只回 UP 主邀请评论的楼中楼（硬闸）" },
+    { "name": "shore_send_dynamic", "what": "发布纯文本动态（带图与定时报错）" },
+    { "name": "shore_send_opus", "what": "图文 Opus：本版未实现（P2）" },
+    { "name": "shore_upload_video", "what": "上传视频：本版未实现（P2）" },
+    { "name": "shore_upload_video_multi", "what": "上传多 P 视频：本版未实现（P2）" },
+    { "name": "shore_live_room", "what": "看直播间：在不在播、标题、主播、分区、人气" },
+    { "name": "shore_live_hot", "what": "当前直播热门房间" },
+    { "name": "shore_live_chat", "what": "读直播间最近的弹幕（只读）" },
+    { "name": "shore_live_listen", "what": "在直播间蹲 N 秒，只收新弹幕" },
+    { "name": "shore_live_send_danmaku", "what": "发一条弹幕（普通用户单条上限 20 字）" },
+    { "name": "shore_send_message", "what": "给显式指定的 receiver_uid 发私信" },
+    { "name": "shore_unread_messages", "what": "未读数：私信、@、回复、点赞" },
+    { "name": "shore_dm_inbox", "what": "读与指定 uid 的私信内容" },
+    { "name": "shore_dm_threads", "what": "私信会话列表" },
+    { "name": "shore_received_replies", "what": "最近收到的评论回复通知" },
+    { "name": "shore_received_at_and_likes", "what": "最近收到的 @ 与点赞通知" },
+    { "name": "shore_guard_scan", "what": "一次拿回 @ 我 + 我视频下的新评论" },
+    { "name": "shore_inbox", "what": "私信 + AT + 回复的统一时间线" },
+    { "name": "shore_inbox_pending", "what": "取监听队列未投递事件；mark 推进游标" },
+    { "name": "shore_inbox_ack", "what": "把指定几条标记成已读 / 已忽略" },
+    { "name": "shore_dm_autoreply", "what": "自动回复发送口，带暂停/安静时段/黑名单/频率闸门" },
+    { "name": "shore_listen_set", "what": "改监听配置：enabled/types/interval/auto_reply/pause 等" },
+    { "name": "shore_listen_status", "what": "监听状态：心跳、队列积压、当前配置" },
+    { "name": "shore_report_save", "what": "写本轮报告 out/<今天>.md 并回解析 history.jsonl" },
+    { "name": "shore_report_harvest", "what": "把某天报告回解析成 history.jsonl" },
+    { "name": "shore_seen_read", "what": "读判重表 seen.md 尾部" },
+    { "name": "shore_seen_append", "what": "往判重表追加一行" },
+    { "name": "shore_archive_append", "what": "往归档 out/<YYYY-MM>.md 追加记录" },
+    { "name": "shore_memory_append", "what": "往 memory.jsonl 追加一条观察" },
+    { "name": "shore_memory_read", "what": "读回最近 N 条记忆" },
+    { "name": "shore_diary_write", "what": "覆盖写当天日记 diary/<今天>.md" },
+    { "name": "shore_say", "what": "留一句「鱼说的话」（≤50 字，覆盖上一句）" },
+    { "name": "shore_setting_get", "what": "读当前设置" },
+    { "name": "shore_setting_set", "what": "改设置；自动行为键需 confirm=true" }
+  ]
+}

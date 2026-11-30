@@ -2,7 +2,7 @@
 
 分工：
 - 本模块只做「读」和「按规则发送」，不自己做判断内容；
-- 回什么由模型决定，这里只保证不刷屏、不重复、不在暂停时发。
+- 回什么由调用方决定，这里只保证不刷屏、不重复、不在暂停时发。
 """
 
 from __future__ import annotations
@@ -162,7 +162,7 @@ async def inbox(
 
 
 async def pending(data_dir, limit: int = 20, mark: bool = True) -> dict[str, Any]:
-    """取监听队列里还没投递的事件。mark=True 表示这次已经投递出去了，游标推进。"""
+    """取监听队列里还没投递的事件。mark=True 表示这次投递给调用方了，游标推进。"""
     res = listen.read_pending(data_dir, limit, mark)
     return {
         "count": res["count"],

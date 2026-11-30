@@ -1,7 +1,7 @@
 {
   "name": "dsh-shiori-shore",
-  "version": "0.3.1",
-  "description": "Bilibili hands for DeepSeek Harness: 59 tools (danmaku, DMs, feed, dynamics, video frames) through a self-contained Python MCP server. 汐岸：给 DSH 的 B 站手。",
+  "version": "0.3.2",
+  "description": "汐岸：把 B 站常用操作注册成 DSH 工具的插件。61 个工具，覆盖读取、互动、直播、私信与本地账本；自带 Python MCP 服务端，可选新消息唤醒。",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -15,12 +15,11 @@
     "cordis.patch.yml",
     "README.md",
     "NOTICE.md",
-    "LICENSE",
-    "THIRD-PARTY-NOTICES.md"
+    "LICENSE"
   ],
   "engines": {
-    "node": ">=22",
-    "dsh": ">=0.2.1-rc.2 <0.5.0"
+    "dsh": ">=0.1.7-rc.1",
+    "node": ">=22"
   },
   "peerDependencies": {
     "@deepseek-ai/dsh-tools": "*",
@@ -35,29 +34,19 @@
     }
   },
   "dsh": {
-    "manifestVersion": 1,
     "bundle": {
       "patch": "./cordis.patch.yml"
     },
     "compatibility": {
       "dsh": ">=0.2.1-rc.2 <0.5.0",
-      "node": ">=22",
+      "node": ">=20",
       "profiles": [
         "desktop",
         "web"
       ]
     }
   },
-  "keywords": [
-    "dsh",
-    "dsh-plugin",
-    "deepseek-harness",
-    "cordis-plugin",
-    "bilibili",
-    "mcp",
-    "danmaku",
-    "live"
-  ],
+  "license": "MIT",
   "author": {
     "name": "Lh1314-China",
     "url": "https://github.com/Lh1314-China"
@@ -70,5 +59,9 @@
   "bugs": {
     "url": "https://github.com/Lh1314-China/dsh-shiori-shore/issues"
   },
-  "license": "MIT"
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness"
+  ]
 }

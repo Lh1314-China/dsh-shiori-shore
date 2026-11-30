@@ -1,103 +1,187 @@
 # 汐岸 · dsh-shiori-shore
 
-给 DeepSeek Harness 的 **B 站手**：内置一个 Python MCP 子进程，把 B 站的常用操作
-注册成 `shore_*` 工具（**59 个**：52 个基础 + 6 个监听 + 1 个取帧）。
+版本 0.3.2 · MIT
 
-Python 侧**原创实现**：HTTP 用标准库，WBI 签名、cookie、412 退避、弹幕解压都是自写的；
-运行时依赖只有 `mcp`，**不依赖** `bilibili-api-python`（GPL），也不包含第三方代码。
+把 B 站常用操作注册成 DSH 工具的插件：搜索、观看、互动、直播、私信、本地账本，一共 61 个工具。插件自带一个 Python MCP 服务端，DSH 启动时把它拉起来，再把工具动态注册成 `shore_*`。
 
-> 设计取向：**无信任闸**——不要求理由、不限制额度、不限制收件人、不强制 @ 谁。
-> 它是一双手，不是审批流。代价是账号权限很高，见文末「已知限制」。
+## 它能做什么
 
-## 前提
+- 看：搜视频、读评论/字幕/弹幕、取视频详情、抽视频画面、看用户与收藏夹、看首页推荐与关注动态、看榜单与热搜。
+- 写：点赞、投币、收藏、关注/拉黑、发评论或回复（可带一张图）、在 UP 主邀请楼里回复、发纯文本动态。
+- 直播：查直播间、看直播热门、读弹幕、蹲一段时间收新弹幕、发一条弹幕。
+- 私信与通知：发私信、读会话、看未读、看 @ 与回复通知、把私信/AT/回复揉成统一收件箱、标记已读。
+- 本地账本：写报告并回解析成 `history.jsonl`、判重表、归档、`memory.jsonl`、日记、一句话状态、设置读写。
+- 可选的新消息唤醒：每 N 秒读一次**本地**收件箱队列，有事件才往指定会话投一条摘要；没事件就静默。
 
-| 需要 | 说明 |
-|---|---|
-| Node **≥ 22** | 插件宿主侧 |
-| DSH **≥ 0.2.1-rc.2** | 见 `dsh.compatibility` |
-| Python **≥ 3.10** + `mcp` | `pip install -r python/requirements.txt` |
-| `ffmpeg`（可选） | 只有 `shore_frames` 取视频画面时需要（`SHORE_FFMPEG` 或 PATH） |
+### 工具
 
-Python 解释器怎么找：`pythonPath` 显式配了就用它；留默认 `python` 时依次探测
-`SHORE_PYTHON` → `python` → `py -3` → `python3`。找不到能 `import mcp` 的解释器时，
-插件照常加载，只是没有工具（日志里写明原因）。
+#### 登录与凭据
+
+| 工具 | 做什么 |
+| --- | --- |
+| `shore_login` | 生成 B 站登录二维码（PNG，返回本地路径）供扫码 |
+| `shore_login_check` | 查扫码状态：`waiting` / `scanning` / `done` / `expired` |
+| `shore_check_credential` | 查当前登录凭证是否有效 |
+
+#### 看（只读）
+
+| 工具 | 做什么 |
+| --- | --- |
+| `shore_search` | 搜 B 站视频：标题、BV 号、播放量、UP、时长 |
+| `shore_comments` | 取视频评论，可按热度或时间排序 |
+| `shore_circle_scan` | 只扫 UP 主本人发出的一级邀请评论，不发任何评论 |
+| `shore_subtitle` | 取视频 AI 字幕全文 |
+| `shore_danmaku` | 取视频弹幕 |
+| `shore_video_info` | 取视频详细信息 |
+| `shore_frames` | 用 ffmpeg 抽 1–5 帧存成 jpg，返回本地路径 |
+| `shore_crawl` | 按关键词批量搜视频，并抓每个视频的评论与字幕 |
+| `shore_video_zones` | 列常用分区 ID（上传选 tid 时用） |
+| `shore_hot_videos` | 当前热门视频列表 |
+| `shore_hot_buzzwords` | 热搜词；`source=hot` 实时热搜，`lexicon` 旧热词图鉴 |
+| `shore_weekly_hot` | 每周必看；`week=0` 取期数目录，`week>0` 取该期视频 |
+| `shore_rank` | 各分区排行榜 |
+| `shore_user_info` | 用户详细信息 |
+| `shore_user_videos` | 用户的投稿视频列表 |
+| `shore_favorite_lists` | 收藏夹列表（`uid=0` 表示当前登录账号） |
+| `shore_favorite_content` | 收藏夹内的视频列表 |
+| `shore_feed` | 首页推荐流（登录态；拿不到退回热门，返回里 `source` 说明走了哪条路） |
+| `shore_dynamic_feed` | 关注动态：关注的人最近发了什么 |
+
+#### 写（互动与发布）
+
+| 工具 | 做什么 |
+| --- | --- |
+| `shore_like` | 点赞 / 取消点赞视频 |
+| `shore_fav` | 收藏 / 取消收藏；不给 `media_id` 就进默认收藏夹 |
+| `shore_coin` | 给视频投币（每支最多 2 枚） |
+| `shore_follow` | 关注 / 取关 / 拉黑 / 取消拉黑 |
+| `shore_reply` | 在视频下发评论或回复某条评论，可带一张本地 jpg/png/webp |
+| `shore_circle_reply` | 只回复 UP 主邀请评论的楼中楼（工具内硬闸） |
+| `shore_send_dynamic` | 发布纯文本动态（带图与定时会明确报错） |
+| `shore_send_opus` | 图文 Opus：本版明确未实现（P2） |
+| `shore_upload_video` | 上传视频：本版明确未实现（P2） |
+| `shore_upload_video_multi` | 上传多 P 视频：本版明确未实现（P2） |
+
+#### 直播
+
+| 工具 | 做什么 |
+| --- | --- |
+| `shore_live_room` | 看直播间：在不在播、标题、主播、分区、人气 |
+| `shore_live_hot` | 当前直播热门房间 |
+| `shore_live_chat` | 读直播间最近的弹幕（只读，不发） |
+| `shore_live_listen` | 在直播间蹲 N 秒，只收这期间的新弹幕 |
+| `shore_live_send_danmaku` | 发一条弹幕（普通用户单条上限 20 字） |
+
+#### 私信与通知
+
+| 工具 | 做什么 |
+| --- | --- |
+| `shore_send_message` | 给显式指定的 `receiver_uid` 发私信 |
+| `shore_unread_messages` | 未读数：私信、@、回复、点赞 |
+| `shore_dm_inbox` | 读「指定用户 ↔ 本号」的私信内容；不给 uid 读最新会话 |
+| `shore_dm_threads` | 私信会话列表：谁最近找过我、未读数、最后一句 |
+| `shore_received_replies` | 最近收到的评论回复通知 |
+| `shore_received_at_and_likes` | 最近收到的 @ 与点赞通知 |
+| `shore_guard_scan` | 一次拿回「谁 @ 了我」+「我视频下的新评论」 |
+| `shore_inbox` | 私信 + AT + 回复揉成一条时间线，倒序 |
+| `shore_inbox_pending` | 取监听队列里还没投递的事件；`mark=true` 推进游标 |
+| `shore_inbox_ack` | 把指定几条标记成已读 / 已忽略 |
+| `shore_dm_autoreply` | 自动回复专用发送口，带暂停/安静时段/黑名单/频率/去重闸门 |
+
+#### 监听
+
+| 工具 | 做什么 |
+| --- | --- |
+| `shore_listen_set` | 改监听配置：`enabled` / `types` / `interval` / `auto_reply` / `pause` / 安静时段等 |
+| `shore_listen_status` | 监听状态：是否活着、心跳多久前、队列积压、当前配置 |
+
+#### 本地账本与设置
+
+| 工具 | 做什么 |
+| --- | --- |
+| `shore_report_save` | 把本轮 Markdown 报告写到 `out/<今天>.md`，并回解析进 `history.jsonl` |
+| `shore_report_harvest` | 把某天的报告回解析成 `history.jsonl`（不传日期就是今天） |
+| `shore_seen_read` | 读判重表 `seen.md` 尾部 |
+| `shore_seen_append` | 往判重表追加一行 |
+| `shore_archive_append` | 往归档 `out/<YYYY-MM>.md` 追加记录 |
+| `shore_memory_append` | 往 `memory.jsonl` 追加一条值得跨天记住的观察 |
+| `shore_memory_read` | 读回最近 N 条记忆 |
+| `shore_diary_write` | 把当天日记整份写到 `diary/<今天>.md`（覆盖写，一天一篇） |
+| `shore_say` | 留一句「鱼说的话」（≤50 字，覆盖上一句） |
+| `shore_setting_get` | 读当前设置 |
+| `shore_setting_set` | 改一个设置；会改自动行为的键必须传 `confirm=true` |
+
+## 装之前要知道
+
+- **需要 B 站登录凭证。** 先调 `shore_login` 扫码，或用 `shore_login_check` 确认；凭证默认写到 `<dataDir>/bili_credential.json`，也认环境变量 `BILI_CRED_FILE`。没有登录时，多数接口会返回 `-101` 未登录或直接报错。
+- **只读 / 可写分界**：上面「看」「登录」「监听（状态）」「本地账本」里的读类工具不改 B 站 账号状态；「写」、`shore_send_message`、`shore_dm_autoreply`、`shore_live_send_danmaku`、`shore_inbox_ack` 会真的落笔。发出去的评论、私信、弹幕都撤不回来。
+- **没有自动评论循环。** 所有写工具只在被调用时执行一次；插件不会自己刷评论。唯一的自动发送入口是 `shore_dm_autoreply`，它同样只在被调用时发，并受 `pause`、安静时段、黑名单、最小间隔、每小时上限约束。
+- **私信必须显式给 `receiver_uid`**：没有默认收件人，也没有群发；但插件**不设收件人白名单**，任意 uid 都会被真实发出，目标要自己把关。
+- **无额度 / 无理由 / 无审批闸门**：插件不要求写理由、不限制调用次数、不弹权限确认。想加约束就在上层 agent 或预设里加。
+- **平台侧限制不归插件管**：`-352` / `-412` 风控、禁言、弹幕 20 字上限、投稿实名、每日投币/关注上限，都是 B 站 的物理限制，撞上就退，别硬刚。
+- **评论的子回复不能带图**：B 站 对楼中楼带图返回 `-400 子评论不能带图`；工具会提前拦住，要发图请发顶层评论。
+- **Windows 低完整性（Low IL）写入问题**：DSH 自带的 Python 运行时可能是 Low 完整性，写 `~/.dsh/shiori-shore` 会 `WinError 5`。解决办法：把 `dataDir` 设成 Low IL 目录（如 `~/.dsh/bili-duty/shiori-shore`），或对目标目录 `icacls <dir> /setintegritylevel "(OI)(CI)Low"`。
+- **装完要重启 DSH**：app 只在启动时读 profile，热加载不生效。
+- **Python 侧要求**：Python ≥ 3.10，装 `python/requirements.txt`（只有 `mcp`）；Node ≥ 22。找得到能 `import mcp` 的解释器才会注册工具，否则插件照常加载但一个工具都没有（日志会写明原因）。
+- **二维码依赖可选包**：`shore_login` 会尽量把二维码渲染成 PNG base64 一起返回；`python/requirements.txt` 只装 `mcp`，没装 `qrcode` 时只返回 `url` 和 `qrcode_key`，需要自己把 url 转成二维码再扫。
+
+## 和谁一起用
+
+| 插件 | 为什么 |
+| --- | --- |
+| `dsh-shiori-bridge` | 用 `bridge_dispatch` 把「读评论 → 起草回复 → 发出去」拆给多个子代理：子代理用 `shore_comments` 读、`shore_reply` 发，主脑用 `bridge_synthesis` 对照几份草稿再定稿 |
+| `dsh-shiori-driver` | 把 `shore_inbox_pending` 里待处理的消息写进 `today.json`，driver 派给挂了 shore 工具的工人会话去回，回完用 `shore_inbox_ack` 标记 |
+| `dsh-cortex-memory` | 唤醒消息只带最近 5 条 `memory.jsonl`；要跨天保留的结论，处理完用 `cortex_write` 落进长期记忆，别只留在 shore 的短账本里 |
+
+## 需要额外装的软件
+
+### Python
+
+插件自带 Python MCP 服务端，需要一个 Python ≥ 3.10 解释器并装它的唯一依赖 `mcp`：
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r python\requirements.txt
+```
+
+装好后，在插件配置里把 `pythonPath` 指向 `.\.venv\Scripts\python.exe`（或设环境变量 `SHORE_PYTHON`）。不指也可以：插件会依次探测 `python` / `py -3` / `python3`，只认能 `import mcp` 的那个。
+
+想直接拿到二维码图片，再装可选的 `qrcode`：`.\.venv\Scripts\python.exe -m pip install qrcode`。
+
+### ffmpeg（只有 `shore_frames` 需要）
+
+`shore_frames` 用 ffmpeg 把视频抽成 jpg。没有 ffmpeg 时其它 60 个工具照常工作，只有抽帧会报「找不到 ffmpeg」。
+
+```powershell
+winget install Gyan.FFmpeg
+```
+
+或从 [ffmpeg.org](https://ffmpeg.org/download.html) 下载，把 `bin` 加进 PATH；也可以用环境变量 `SHORE_FFMPEG` 直接指定 `ffmpeg.exe` 路径。
 
 ## 安装
 
-```powershell
-# npm
-dsh plugin --profile desktop add dsh-shiori-shore
+### 一键包（Windows）
 
-# 或直接装 GitHub 仓库
-dsh plugin --profile desktop add github:Lh1314-China/dsh-shiori-shore
-```
+1. 解压压缩包到任意目录；
+2. 双击 `install.cmd`；
+3. 想先看它要做什么，就在 PowerShell 里跑 `.\install.ps1 -DryRun`（不会改任何东西）。
 
-装完**重启 DSH**（app 只在启动时读 profile，热加载不生效）。
-工具出现后先调一次 `shore_check_credential` 验登录。
+脚本会找 `dsh` 命令、校验 SHA256、备份 profile 的 `package.json`，再装进 `desktop` profile。装完**重启 DSH** 生效，然后先调 `shore_check_credential` 看登录状态。
 
-## 配置
-
-设置页可改，或在 profile 的 `cordis.patch.yml` 里覆盖：
-
-| 键 | 默认 | 含义 |
-|---|---|---|
-| `enabled` | `true` | 总开关 |
-| `pythonPath` | `python` | Python 解释器；空/默认则自动探测 |
-| `dataDir` | `''` | 数据目录；空 = `~/.dsh/shiori-shore` |
-| `toolPrefix` | `shore_` | 工具名前缀 |
-| `toolsAllow` | `[]` | 只放开部分工具；空 = 全部 |
-| `startupTimeoutMs` | `60000` | MCP 子进程启动超时 |
-| `ledger` | `true` | 本地账本（工具调用流水） |
-| `wakeEnabled` | `false` | 新消息唤醒：有私信/AT/回复才叫醒模型 |
-| `wakeSessionId` | `''` | 唤醒投递到哪个会话 |
-| `wakeIntervalSec` | `45` | 轮询间隔 |
-
-## 凭证与数据
-
-- 登录：`shore_login` 出二维码 → `shore_login_check` 确认。凭证写到
-  `<dataDir>/bili_credential.json`（你自己的账号，**不随包分发、不上传**）。
-- 数据目录默认 `~/.dsh/shiori-shore`：账本、本地凭证副本、取帧缓存都在这里。
-- 删掉这个目录只是丢账本和本地副本，不影响 DSH 启动。
-
-## 工具
-
-- **52 个基础工具**：视频/用户/评论/私信/动态/收藏/关注/投币等（见 `test/schemas.json`）
-- **6 个监听工具**：`shore_inbox_pending` 等，只读队列、不自动发
-- **1 个取帧工具**：`shore_frames` —— 取 B 站视频真实画面（需要 ffmpeg）
-
-⚠️ 无闸意味着这些工具能对你的账号做真实操作；装之前想清楚谁能使唤它。
-
-## 冒烟测试
+### npm
 
 ```powershell
-$env:SHORE_PYTHON = "<你的 venv>\Scripts\python.exe"
-node test/smoke.mjs
+dsh plugin --profile desktop add dsh-shiori-shore@0.3.2
 ```
 
-期望：工具数 52，`shore_check_credential` 返回 `logged_in: true`，最后一行 `SMOKE OK`。
+## 卸载
 
-## 回滚
+```powershell
+dsh plugin --profile desktop remove dsh-shiori-shore
+```
 
-1. `dsh plugin --profile desktop remove dsh-shiori-shore`（或从 `dsh.profile.bundles` 删掉）。
-2. 重启 DSH，`shore_*` 工具消失。
-3. 数据目录可保留；删了只丢账本与本地凭证副本。
+数据目录 `~/.dsh/shiori-shore/`（凭证副本、账本、报告、记忆、日记）可保留；删掉只是丢这些本地文件，不影响 B 站 账号本身。
 
-## 已知限制
+## 许可
 
-- **只在启动时读 profile**：装完或改配置必须重启 DSH。
-- **登录二维码**会往 `python/` 写 `qrcode_login.png`；插件目录只读时会失败——
-  把 `dataDir` 指到可写目录，或先把凭证放进 `<dataDir>/bili_credential.json`。
-- **平台风控不归我们管**：-352 / -412 / 禁言 / 弹幕 20 字 / 投稿实名 / 每日投币关注上限，
-  都是 B 站侧限制，撞上就退，别硬刚。
-- **`BILI_MCP_TOOLS` 会被插件清空**：父进程带这个白名单会裁工具；插件置空 = 全放。
-- **无闸不等于无边界**：改密码、换绑、实名、注销、大额消费、删视频这类不可回滚操作，
-  建议不要交给自动流程。
-
-## 来源与许可
-
-- 本包 **MIT**，见 [LICENSE](./LICENSE)。
-- 宿主侧两个文件来自 MIT 项目：`lib/hostdeps.mjs` 与 `lib/mcp.mjs`
-  （`dsh-bili-pond` / `dsh-bili-scroll`，Copyright (c) 2026 YOYOLnFu and
-  dsh-bili-duty contributors）。署名与完整许可见 [NOTICE.md](./NOTICE.md) 与
-  [THIRD-PARTY-NOTICES.md](./THIRD-PARTY-NOTICES.md)。
-- `python/` 侧为原创实现，不含第三方代码，也不依赖 GPL 的 `bilibili-api-python`。
+MIT © 2026 Lh1314-China

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from typing import Any
 
 from .client import API_ROOT, Client, ShoreError
@@ -297,14 +298,85 @@ async def fav(cli: Client, bvid: str, fav_: bool = True, media_id: int = 0) -> d
     return {"bvid": bv, "media_id": target, "action": "fav" if fav_ else "unfav", "result": data}
 
 
-async def reply(cli: Client, bvid: str, text: str, rpid: int = 0, root: int = 0) -> dict:
+_IMAGE_MIME = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+}
+_MAX_IMAGE_BYTES = 20 * 1024 * 1024
+
+
+async def upload_comment_image(cli: Client, path: str) -> dict:
+    """把本地图片传到 B站 动态图床，返回评论 pictures 里的一项。
+
+    图床走 `x/dynamic/feed/draw/upload_bfs`（multipart）；返回字段是 image_url /
+    image_width / image_height，评论 add 时要把它们改名成 img_src / img_width / img_height。
+    """
+    name, mime, raw = _read_image(path)
+    return await _upload_image_bytes(cli, name, mime, raw)
+
+
+def _read_image(path: str) -> tuple[str, str, bytes]:
+    """本地校验 + 读字节。放在联网之前，坏路径/坏格式要立刻失败。"""
+    p = Path(str(path or "").strip())
+    if not p.is_file():
+        raise ShoreError(f"图片不存在：{p}")
+    mime = _IMAGE_MIME.get(p.suffix.lower())
+    if not mime:
+        raise ShoreError("评论配图只支持 jpg / png / webp")
+    raw = p.read_bytes()
+    if len(raw) > _MAX_IMAGE_BYTES:
+        raise ShoreError(f"图片太大（{len(raw) // 1024} KB），上限 {_MAX_IMAGE_BYTES // 1024 // 1024} MB")
+    return p.name, mime, raw
+
+
+async def _upload_image_bytes(cli: Client, name: str, mime: str, raw: bytes) -> dict:
+    # 上传是同步 urllib，最坏要 60 秒；丢到线程里跑，别把事件循环（监听/唤醒）一起堵死
+    info = await asyncio.to_thread(
+        cli.upload_file,
+        "https://api.bilibili.com/x/dynamic/feed/draw/upload_bfs",
+        {"biz": "draw", "category": "daily"},
+        {"file_up": (name, raw, mime)},
+        referer="https://www.bilibili.com/",
+    )
+    src = str(info.get("image_url") or info.get("img_src") or "")
+    if not src:
+        raise ShoreError("图床上传成功但没有返回 image_url")
+    return {
+        "img_src": src,
+        "img_width": int(info.get("image_width") or info.get("img_width") or 0),
+        "img_height": int(info.get("image_height") or info.get("img_height") or 0),
+        "img_size": int(info.get("img_size") or len(raw)),
+    }
+
+
+async def reply(
+    cli: Client,
+    bvid: str,
+    text: str,
+    rpid: int = 0,
+    root: int = 0,
+    pics: list[str] | None = None,
+) -> dict:
     bv = norm_bvid(bvid)
     body = str(text or "").strip()
     if not body:
         raise ShoreError("评论内容不能为空")
+    if (rpid or root) and pics:
+        raise ShoreError("子评论不能带图（B站 限制）；要发图请发顶层评论")
+
+    # 先本地校验/读图：坏路径在联网之前就报错，不会白等网络超时
+    prepared = [_read_image(item) for item in (pics or [])[:4]]
 
     aid = await _aid_of(cli, bv)
     payload: dict[str, Any] = {"oid": aid, "type": 1, "message": body}
+
+    pic_rows: list[dict] = []
+    for name, mime, raw in prepared:
+        pic_rows.append(await _upload_image_bytes(cli, name, mime, raw))
+    if pic_rows:
+        payload["pictures"] = json.dumps(pic_rows, ensure_ascii=False)
 
     parent = int(root or rpid or 0)
     if parent:
@@ -316,7 +388,14 @@ async def reply(cli: Client, bvid: str, text: str, rpid: int = 0, root: int = 0)
         payload,
         referer=f"https://www.bilibili.com/video/{bv}",
     )
-    return {"bvid": bv, "aid": aid, "text": body, "root": payload.get("root"), "result": data}
+    return {
+        "bvid": bv,
+        "aid": aid,
+        "text": body,
+        "root": payload.get("root"),
+        "pictures": len(pic_rows),
+        "result": data,
+    }
 
 
 _RELATION_ACT = {"follow": 1, "unfollow": 2, "block": 5, "unblock": 6}

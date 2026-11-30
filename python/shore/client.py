@@ -12,7 +12,9 @@
 风控约定（实测有效的组合）：
 
 - 固定正常 UA + `Referer: https://www.bilibili.com/`
-- HTTP 412 退避：1s → 3s → 9s，最多 3 次，仍失败就抛错，不无限重试
+- HTTP 412 退避：1s → 3s → 9s，最多 3 次，仍失败就抛错，不无限重试；
+  **只对 GET 生效**——412 是服务器已收到请求后的风控响应，写操作（POST）重试有重复风险，
+  命中即抛 RiskControlError 交上层人工确认
 - 写操作一律带 `csrf=<bili_jct>`，缺 jct 直接拒绝，不发出半截请求
 """
 
@@ -23,6 +25,7 @@ import json
 import logging
 import os
 import socket
+import ssl
 import time
 import urllib.error
 import urllib.parse
@@ -147,7 +150,7 @@ class Client:
     """
 
     cred: Credential
-    timeout: float = 15.0
+    timeout: float = 25.0
     retries: int = 3
     _mixin_key: str = field(default="", init=False, repr=False)
     _mixin_at: float = field(default=0.0, init=False, repr=False)
@@ -236,7 +239,7 @@ class Client:
     def _headers_with_cookies(self, referer: str | None) -> dict[str, str]:
         """请求头 + 登录 cookie。
 
-        补充说明：原实现只带 UA/Referer，从不发 Cookie，
+        二〇二六-十一-二十 补：原实现只带 UA/Referer，从不发 Cookie，
         所有登录态接口都会被判"未登录"（nav 永远 -101）。
         """
         headers = self._headers(referer)
@@ -286,6 +289,12 @@ class Client:
 
             except urllib.error.HTTPError as e:
                 if e.code == 412:
+                    # ⚠️ 412 是「服务器已收到请求之后」的风控响应，写操作（POST）重试有重复
+                    # 发评论 / 发私信的风险。所以只有 GET 才退避重试；写操作直接抛
+                    # RiskControlError，交上层人工确认（B站写接口没有客户端幂等键）。
+                    if method != "GET":
+                        log.warning("写操作命中 412 风控，不重试，交上层人工确认")
+                        raise RiskControlError("HTTP 412 风控拦截（写操作不重试，请人工确认）", http=412)
                     wait = 1 * (3 ** attempt)
                     log.warning("命中 412 风控，%s 秒后重试（第 %s/%s 次）", wait, attempt + 1, self.retries)
                     time.sleep(wait)
@@ -294,9 +303,49 @@ class Client:
                 raise ShoreError(f"HTTP {e.code}", http=e.code)
 
             except urllib.error.URLError as e:
+                # 网络层抖动（TLS 握手超时 / 连接重置）在 msgfeed 这类接口上偶发：
+                # 实测 msgfeed/reply 和 msgfeed/at 都会随机握手超时（2026-11-28 把超时从 15s
+                # 提到 25s、退避 1s 提到 3s/6s，见下方 wait 计算），重试就能通。
+                # ⚠️ 读操作（GET）照旧重试；写操作（POST）默认不重试——怕重复发评论。
+                #
+                # 唯一的例外是「TLS 握手阶段就失败」：握手阶段 HTTP 请求行和 body 都还没
+                # 写进 socket，服务器一个字节也没收到，重试不可能重复发帖。
+                #
+                # ⚠️ 但只认 ssl.SSLError（砚儿审计 2026-11-27 抓到的问题）：
+                #    Connection reset / Connection aborted 是 socket 层错误，不是握手专属——
+                #    POST 的 body 已经 sendall 出去、服务端开始落库之后才被掐断，也会报这两个。
+                #    把这两种也当「握手失败」去重试，就会发第二条评论。B站评论接口没有
+                #    客户端幂等键可依赖，所以宁可漏重试，绝不重复发。
+                handshake_failed = isinstance(e.reason, ssl.SSLError)
+                get_retry = method == "GET" and attempt < self.retries - 1
+                write_retry = handshake_failed and method != "GET" and attempt < 1 and self.retries > 1
+                if get_retry or write_retry:
+                    wait = 3.0 * (attempt + 1)
+                    log.warning(
+                        "网络不可达（%s），%.0f 秒后重试（第 %s/%s 次）：%s",
+                        "握手阶段·写操作亦可安全重试" if write_retry and not get_retry else "网络抖动",
+                        wait,
+                        attempt + 1,
+                        self.retries,
+                        e.reason,
+                    )
+                    time.sleep(wait)
+                    last_error = ShoreError(f"网络不可达：{e.reason}")
+                    continue
                 raise ShoreError(f"网络不可达：{e.reason}")
 
             except TimeoutError:
+                if method == "GET" and attempt < self.retries - 1:
+                    wait = 3.0 * (attempt + 1)
+                    log.warning(
+                        "请求超时，%.0f 秒后重试（第 %s/%s 次）",
+                        wait,
+                        attempt + 1,
+                        self.retries,
+                    )
+                    time.sleep(wait)
+                    last_error = ShoreError(f"请求超时（{self.timeout}s）")
+                    continue
                 raise ShoreError(f"请求超时（{self.timeout}s）")
 
         raise last_error or ShoreError("请求失败（已重试）")
@@ -355,6 +404,63 @@ class Client:
         payload.setdefault("csrf_token", self.cred.bili_jct)
         body = self.post_json(url, payload, **kwargs)
         return body.get("data")
+
+    def upload_file(
+        self,
+        url: str,
+        fields: Mapping[str, Any] | None = None,
+        files: Mapping[str, tuple[str, bytes, str]] | None = None,
+        *,
+        referer: str | None = None,
+    ) -> dict:
+        """multipart/form-data 上传（评论晒图走动态图床）。
+
+        files: 字段名 -> (文件名, 字节, mime)。写操作，自动补 csrf。
+        返回 data 字段（图床会回 image_url / image_width / image_height / img_size）。
+        """
+        self.cred.require_write()
+        form = dict(fields or {})
+        form.setdefault("csrf", self.cred.bili_jct)
+
+        boundary = "----shore" + os.urandom(16).hex()
+        chunks: list[bytes] = []
+        for key, val in form.items():
+            chunks.append(
+                f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{val}\r\n'.encode("utf-8")
+            )
+        for key, (fname, raw, mime) in (files or {}).items():
+            chunks.append(
+                f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"; filename="{fname}"\r\n'
+                f"Content-Type: {mime}\r\n\r\n".encode("utf-8")
+            )
+            chunks.append(raw)
+            chunks.append(b"\r\n")
+        chunks.append(f"--{boundary}--\r\n".encode("utf-8"))
+        body = b"".join(chunks)
+
+        headers = self._headers_with_cookies(referer)
+        headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
+        headers["Content-Length"] = str(len(body))
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            with self._opener.open(req, timeout=max(self.timeout, 60.0)) as resp:
+                raw_resp = resp.read()
+        except urllib.error.HTTPError as e:
+            raise ShoreError(f"上传失败 HTTP {e.code}", http=e.code)
+        except urllib.error.URLError as e:
+            raise ShoreError(f"上传网络不可达：{e.reason}")
+
+        try:
+            parsed = json.loads(raw_resp.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            raise ShoreError("上传响应不是 JSON")
+        code = int(parsed.get("code") or 0)
+        if code != 0:
+            msg = str(parsed.get("message") or parsed.get("msg") or f"code={code}")
+            if code in (412, -412, -352, -351):
+                raise RiskControlError(msg, code=code)
+            raise ShoreError(msg, code=code)
+        return parsed.get("data") or {}
 
     def get_bytes(
         self,

@@ -39,12 +39,9 @@ def find_ffmpeg() -> str:
     found = shutil.which("ffmpeg")
     if found:
         return found
-    for p in (
-        os.environ.get("SHORE_FFMPEG", "ffmpeg"),
-        r"C:\ffmpeg\bin\ffmpeg.exe",
-    ):
-        if Path(p).is_file():
-            return p
+    fallback = r"C:\ffmpeg\bin\ffmpeg.exe"
+    if Path(fallback).is_file():
+        return fallback
     raise ShoreError("找不到 ffmpeg：设 SHORE_FFMPEG 环境变量，或把 ffmpeg 放进 PATH")
 
 

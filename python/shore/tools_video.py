@@ -519,12 +519,27 @@ async def circle_reply(cli: Client, bvid: str, rpid: int, text: str) -> dict:
     if not any(w in root_text for w in _INVITE_HINTS):
         raise ShoreError("拒绝：该评论正文不含邀请语义")
 
+    # 2026-11-27 加：判重——这楼回过了就提醒一句，但不拦。
+    # 默认留软限制，由调用方自己判断；感兴趣就回，不感兴趣就换楼。
+    warnings: list[str] = []
+    mine = int(getattr(getattr(cli, "cred", None), "uid_int", 0) or 0)
+    if mine:
+        replied_before = any(
+            int((r.get("member") or {}).get("mid") or 0) == mine
+            for r in (target.get("replies") or [])
+        )
+        if replied_before:
+            warnings.append("这楼你之前回过一条（只是提醒，想再回就回）")
+
     body = cli.post_write(
         f"{API_ROOT}/x/v2/reply/add",
         {"oid": aid, "type": 1, "message": str(text or "").strip(), "root": int(rpid), "parent": int(rpid)},
         referer=f"https://www.bilibili.com/video/{bv}",
     )
-    return {"bvid": bv, "aid": aid, "rpid": int(rpid), "text": text, "result": body}
+    out = {"bvid": bv, "aid": aid, "rpid": int(rpid), "text": text, "result": body}
+    if warnings:
+        out["warnings"] = warnings
+    return out
 
 
 # ----------------------------------------------------------------------

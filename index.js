@@ -1,20 +1,20 @@
 /**
- * dsh-shiori-shore —— 汐岸 · 给 DSH 的 B 站手（host 半端）
+ * dsh-shiori-shore —— 汐岸 · B 站工具（host 半端）
  * ============================================================================
  * 做什么：
  *   插件内部起一份 Python MCP（`python/shore_server.py`，它 import `shore.server`），
- *   把 MCP `tools/list` 出来的 58 个工具**动态注册**成 DSH 工具（默认前缀 `shore_`）。
+ *   把 MCP `tools/list` 出来的 61 个工具**动态注册**成 DSH 工具（默认前缀 `shore_`）。
  *
- * 三条硬要求（设计约束）：
+ * 三条硬要求（原任务书）：
  *   ① 独立：不 import 鱼塘、不写死 `bili-duty` 路径；凭证/数据默认 `~/.dsh/shiori-shore`。
  *   ② 无闸：不要求理由、不限额、不设收件人白名单、不强制 @ 谁。
  *      —— 本文件里没有任何额度/理由/白名单检查；`BILI_MCP_TOOLS` 显式清空，防止父进程的环境裁剪工具。
- *   ③ 58 个工具：从 MCP `tools/list` 动态注册，DSH 名 = `shore_` + 原工具名去掉 `bili_`。
+ *   ③ 61 个工具：从 MCP `tools/list` 动态注册，DSH 名 = `shore_` + 原工具名去掉 `bili_`。
  *
  * 只做底座，不搬鱼塘的值班/守护业务逻辑（那是 v0.2）。
  * ============================================================================
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, renameSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -24,6 +24,19 @@ import { loadHostDeps } from './lib/hostdeps.mjs'
 import { McpClient } from './lib/mcp.mjs'
 import { paramsOf } from './lib/schema.mjs'
 import { resolvePython } from './lib/python.mjs'
+
+// ── 死信（2026-11-29 外部评审复检）──
+// 批内重试有界还不够：持久故障下「放弃本批 → 下轮正常取 → 同一条再投 → 再放弃」会无界循环。
+// 同一批第二次放弃就写死信、永久跳过，并告警一次。这是「归宿」。
+const DEAD_LETTER_FILE = join(homedir(), '.dsh', 'shiori-shore', 'dead-letter.jsonl')
+function writeDeadLetter(rec) {
+  try {
+    mkdirSync(dirname(DEAD_LETTER_FILE), { recursive: true })
+    appendFileSync(DEAD_LETTER_FILE, `${JSON.stringify({ at: new Date().toISOString(), ...rec })}\n`, 'utf8')
+  } catch {
+    /* 死信写不了只能靠日志兜底 */
+  }
+}
 
 const hostDeps = await loadHostDeps()
 const z = hostDeps.z
@@ -59,7 +72,7 @@ export const Config = !z ? undefined : z.object({
   dataDir: z.string().default(''),
   /** DSH 工具名前缀。默认 `shore_`（`bili_search` → `shore_search`） */
   toolPrefix: z.string().default('shore_'),
-  /** 只注册这些工具（MCP 原名或 DSH 名都认）。留空 = 58 个全放 */
+  /** 只注册这些工具（MCP 原名或 DSH 名都认）。留空 = 61 个全放 */
   toolsAllow: z.array(z.string()).default([]),
   /** MCP initialize 超时（毫秒） */
   startupTimeoutMs: z.natural().default(60000),
@@ -100,6 +113,49 @@ const pidAlive = (pid) => {
 }
 
 /** 日志同时落到 <dataDir>/plugin.log —— 宿主控制台看不到时还能查 */
+// 2026-11-29 软上限：1MB 一份、保留最近 keep 份（.1 最新、.keep 最老），总量封顶 (keep+1)MB。
+// 不做「覆盖 .1」的硬切 —— 旧的往外挪一格，最老的才走，留几份历史可翻。
+// 任何一步失败都跳过，日志问题绝不能让服务起不来。
+function rotateLogIfNeeded(file, { maxBytes = 1024 * 1024, keep = 3 } = {}) {
+  try {
+    if (!existsSync(file)) return false
+    let size = 0
+    try { size = statSync(file).size } catch { return false }
+    if (size < maxBytes) return false
+    for (let i = keep - 1; i >= 1; i -= 1) {
+      const from = `${file}.${i}`
+      if (!existsSync(from)) continue
+      const to = `${file}.${i + 1}`
+      try { if (existsSync(to)) rmSync(to, { force: true }) } catch { /* 删不掉就跳过这一份 */ }
+      try { renameSync(from, to) } catch { /* 挪不动就留原位 */ }
+    }
+    try {
+      const first = `${file}.1`
+      if (existsSync(first)) rmSync(first, { force: true })
+      renameSync(file, first)
+    } catch {
+      return false
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** 行数软上限：只留最近 keep 行（pid 记录这类「每次启动 +1」的文件用）。失败跳过。 */
+function trimLines(file, keep = 200) {
+  try {
+    if (!existsSync(file)) return false
+    const lines = readFileSync(file, 'utf8').split('\n').filter(Boolean)
+    if (lines.length <= keep) return false
+    renameSync(file, `${file}.bak`)
+    appendFileSync(file, lines.slice(-keep).join('\n') + '\n', 'utf8')
+    return true
+  } catch {
+    return false
+  }
+}
+
 let LOG_FILE = null
 let LOG_WRITE_BROKEN = false
 const log = (msg) => {
@@ -107,6 +163,7 @@ const log = (msg) => {
   try { console.log(`[dsh-shiori-shore] ${msg}`) } catch { /* 没有 console 就算了 */ }
   if (!LOG_FILE) return
   try {
+    rotateLogIfNeeded(LOG_FILE) // 2026-11-29 软上限：1MB × 4 封顶
     appendFileSync(LOG_FILE, line + '\n', 'utf8')
     if (LOG_WRITE_BROKEN) {
       // 恢复也要说一声，否则中间那段空白看起来像没记
@@ -187,17 +244,62 @@ const startWaker = (ctx, client, cfg) => {
   let stopped = false
   let warnedNoSc = false
   let fails = 0
+  // 2026-11-29 补（复核后）：
+  // ① mark 只推进到「本次返回的最大 seq」，prompt 成功但 mark 失败时同批会每轮重投 →
+  //    记下最后投递的 seq，60 秒内不重复叫醒同一批。
+  // ② sc.prompt 抛错原来每 45 秒一条日志（一天 1920 条）→ 失败按 2 倍退避，封顶 15 分钟。
+  let lastSeqSent = 0
+  let lastSentAt = 0
+  let nextAllowedAt = 0
+  // 2026-11-29 三修（复核）：prompt 成功后 mark 失败 → 记 pendingMark，
+  // 下一轮只补记账、不重投 prompt。缺的从来不是投递，是记账。
+  let pendingMark = false
+  // 补记账连续失败计数：到顶就放弃本批（宁可下次重复一次，不能永久卡死 —— 评审指出）
+  let markFails = 0
+  // 已判死信的 maxSeq：同一批第二次放弃后永久跳过
+  let deadSeq = 0
 
   const tick = async () => {
     if (inFlight || stopped) return
+    if (Date.now() < nextAllowedAt) return
     inFlight = true
     try {
+      // 上一轮投递成功但游标没推进：这轮只补 mark，别重复叫醒她
+      if (pendingMark) {
+        try {
+          await client.call('bili_inbox_pending', { limit: 20, mark: true }, { timeoutMs: 20000 })
+          pendingMark = false
+          markFails = 0
+          log('补记账成功：上一轮已投递消息的游标推进了')
+        } catch (e) {
+          markFails += 1
+          const err = errLine(e)
+          if (markFails >= 5) {
+            // 同一批第二次放弃 → 死信，永久跳过；第一次放弃只记「已放弃过」
+            if (lastSeqSent > 0 && lastSeqSent === deadSeq) {
+              writeDeadLetter({ seq: lastSeqSent, reason: err, stage: 'mark-abandoned-twice' })
+              log(`死信：seq ${lastSeqSent} 两轮记账都失败，已写 dead-letter.jsonl，永久跳过`)
+            } else {
+              deadSeq = lastSeqSent
+            }
+            pendingMark = false
+            markFails = 0
+            log(`补记账连续失败 5 次，放弃本批（下轮正常取，可能重复一次）：${err}`)
+          } else {
+            log(`补记账再失败（第 ${markFails}/5 次，不重投）：${err}`)
+          }
+        }
+        return
+      }
       const sc = ctx.get('sessionController')
       if (!sc || typeof sc.prompt !== 'function') {
         if (!warnedNoSc) {
           warnedNoSc = true
-          log('唤醒等待中：sessionController 还没就绪（下一轮再看）')
+          log('唤醒等待中：sessionController 还没就绪（开始退避重试）')
         }
+        // 2026-11-29 补：sc 不存在时原来没有退避 —— 主脑会话没开就是每天约 1920 次空转。
+        fails += 1
+        nextAllowedAt = Date.now() + Math.min(15 * 60 * 1000, every * Math.pow(2, Math.min(fails - 1, 5)))
         return
       }
 
@@ -209,39 +311,78 @@ const startWaker = (ctx, client, cfg) => {
         // 读不到状态也继续，prompt 失败会在下面留痕
       }
 
-      const raw = await client.call('bili_inbox_pending', { limit: 20, mark: true }, { timeoutMs: 20000 })
+      // 2026-11-29 修：先取不推进游标（mark:false），投递成功后再 mark。
+      // 原来 mark:true 在前、prompt 在后，prompt 失败（超时/会话忙）就把消息记成「已投递」，
+      // 重试也拿不回来 —— queue 71/70 卡住的那条就是这么丢的。
+      const raw = await client.call('bili_inbox_pending', { limit: 20, mark: false }, { timeoutMs: 20000 })
       let res = null
       try {
         res = typeof raw === 'string' ? JSON.parse(raw) : raw
       } catch {
         return
       }
-      if (!res || !Number(res.count)) return
+      if (!res || !Number(res.count)) {
+        // 空转不是失败：历史失败计数清零，免得上一次失败的退避拖累下一次真实故障（评审指出）
+        fails = 0
+        nextAllowedAt = 0
+        return
+      }
 
       const items = Array.isArray(res.items) ? res.items : []
+      const seqs = items.map((it) => Number(it.seq) || 0).filter((n) => n > 0)
+      const maxSeq = seqs.length ? Math.max(...seqs) : 0
+      // 同一批（最大 seq 相同）60 秒内投过就不再重复叫醒；60 秒后允许重试
+      if (maxSeq > 0 && maxSeq === lastSeqSent && Date.now() - lastSentAt < 60000) return
+      // 已判死信的批次：永久跳过（原因在 dead-letter.jsonl）
+      if (maxSeq > 0 && maxSeq === deadSeq) return
       const lines = items.slice(0, 3).map((it) =>
         `· ${String(it.type || '消息')}：${String(it.uname || it.uid || '').slice(0, 20)} ${String(it.text || '').replace(/\s+/g, ' ').slice(0, 60)}`,
       )
-      const text = `汐岸：有 ${res.count} 条新消息（私信 / AT / 回复）。\n${lines.join('\n')}\n\n用 shore_inbox 看详情，要回就回；处理完用 shore_inbox_ack 标记。`
+
+      // 2026-11-27 补：把最近几条记忆一起带过去。
+      // 原来 memory.jsonl 只写不读，偏好记了却不回流到行为——等于没记。
+      let memoryText = ''
+      try {
+        const memRaw = await client.call('bili_memory_read', { limit: 5 }, { timeoutMs: 10000 })
+        const mem = typeof memRaw === 'string' ? JSON.parse(memRaw) : memRaw
+        const memItems = Array.isArray(mem?.items) ? mem.items : []
+        if (memItems.length) {
+          memoryText = `\n\n你最近记住的：\n${memItems.map((x) => `· ${String(x.what || '').slice(0, 80)}`).join('\n')}`
+        }
+      } catch {
+        // 记忆读不到不影响唤醒本身
+      }
+
+      const text = `汐岸：有 ${res.count} 条新消息（私信 / AT / 回复）。\n${lines.join('\n')}\n\n用 shore_inbox 看详情，要回就回；处理完用 shore_inbox_ack 标记。${memoryText}\n\n（处理完若有值得长期记住的，用 cortex_write 写进 cortex；shore 自己的 memory.jsonl 只留给下一次唤醒用，不是长期记忆。）`
 
       await sc.prompt(
         {
           requestId: `shore-wake-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
           sessionId: sid,
           mode: 'queue',
-          content: [{ type: 'text', text: text.slice(0, 600) }],
+          content: [{ type: 'text', text: text.slice(0, 1200) }],
         },
         new AbortController().signal,
       )
+      // 投递成功后才推进游标；失败时记 pendingMark，下一轮只补记账、不重投
+      try {
+        await client.call('bili_inbox_pending', { limit: 20, mark: true }, { timeoutMs: 20000 })
+      } catch (e) {
+        pendingMark = true
+        log(`投递已成功，但推进游标失败（下一轮只补记账，不重投）：${errLine(e)}`)
+      }
+      lastSeqSent = maxSeq
+      lastSentAt = Date.now()
       log(`唤醒：已投递 ${res.count} 条新消息到 ${sid}`)
       fails = 0
+      nextAllowedAt = 0
     } catch (e) {
       fails++
-      log(`唤醒这一轮失败（第 ${fails} 次，下一轮再试）：${errLine(e)}`)
-      if (fails >= 5) {
-        stopped = true
-        log('唤醒连续失败 5 次，已停用（修好配置/会话 id 后重启插件）')
-      }
+      // 2026-11-29 修：不再「连败 5 次永久停」，也按 2 倍退避（封顶 15 分钟），
+      // 免得 sc.prompt 抛错时每 45 秒刷一条日志（实测一天 1920 条）。
+      const backoffMs = Math.min(15 * 60 * 1000, every * Math.pow(2, Math.min(fails - 1, 5)))
+      nextAllowedAt = Date.now() + backoffMs
+      log(`唤醒这一轮失败（第 ${fails} 次，${Math.round(backoffMs / 1000)}s 后重试）：${errLine(e)}`)
     } finally {
       inFlight = false
     }
@@ -276,6 +417,8 @@ export async function apply(ctx, config) {
 
   const python = resolvePython(cfg)
   const stderrFile = join(dataDir, 'mcp-stderr.log')
+  // 2026-11-29 软上限：子进程 stderr 也滚（1MB × 4），否则它只增不减
+  rotateLogIfNeeded(stderrFile)
   log(`版本=${PKG.version || '未知'}，Python=${python.command}${python.args.length ? ' ' + python.args.join(' ') : ''}，dataDir=${dataDir}，stderr落盘=${stderrFile}`)
 
   const client = new McpClient({
@@ -285,7 +428,7 @@ export async function apply(ctx, config) {
     env: {
       // 汐岸的家：凭证优先 <dataDir>/bili_credential.json，账本落 <dataDir>/ledger
       BILI_DUTY_HOME: dataDir,
-      // ⭐ 显式清空白名单：父进程若带着 BILI_MCP_TOOLS 会裁工具，这里必须置空 = 58 个全放
+      // ⭐ 显式清空白名单：父进程若带着 BILI_MCP_TOOLS 会裁工具，这里必须置空 = 61 个全放
       BILI_MCP_TOOLS: '',
       SHORE_LEDGER: cfg.ledger === false ? '0' : '1',
       // Python 侧的中文 / emoji 走管道必须钉死 UTF-8（Windows 默认 GBK 会炸）
@@ -333,6 +476,8 @@ export async function apply(ctx, config) {
       if (registerTool(ctx, spec)) registered++
     }
     const pidFile = join(dataDir, 'python-pid.log')
+    // 2026-11-29 软上限：pid 记录只留最近 200 条（每次启动 +1，涨得慢但别无限）
+    trimLines(pidFile, 200)
     const pyId = lastPythonIdentity(pidFile)
     log(`已注册 ${registered}/${tools.length} 个工具（前缀 ${prefix}，pid=${client.pid ?? '未知'}，版本=${PKG.version || '未知'}）`)
     // 两个路径字段刻意分开：sys_executable 可能被 __PYVENV_LAUNCHER__ 改写成 venv 壳，
